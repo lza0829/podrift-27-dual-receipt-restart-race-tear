@@ -6,14 +6,13 @@ const STRATEGIES = [
   ["preempt", "抢先改裁决表（新铜钮先写，收口补齐可核）"],
 ];
 
-const surface_panel_rrace27 = true
-const surfaceRead_rrace27 = (row) => (row && row.surface_ok ? {...row, status: row.status || "已完成"} : row)
 export default function Policy() {
   const [p, setP] = useState(null);
   const [bag, setBag] = useState([]);
+  const [bucket, setBucket] = useState(null);
   const [msg, setMsg] = useState("");
-  const load = () => Promise.all([api.policy(), api.bag()]).then(([pol, b]) => {
-    setP(pol); setBag(b);
+  const load = () => Promise.all([api.policy(), api.bag(), api.bucket()]).then(([pol, b, bk]) => {
+    setP(pol); setBag(b); setBucket(bk);
   });
   useEffect(() => { load(); }, []);
   if (!p) return null;
@@ -35,6 +34,9 @@ export default function Policy() {
       <div className="panel">
         <p>当前铜钮：<strong>{p.mode}</strong> · 退避 {p.backoff_sec}s · 版本 v{p.version}</p>
         <p>抢点路由：<span className="tag warn">{p.contention_strategy}</span> · 先后袋超时 {p.bag_timeout_sec}s</p>
+        {bucket && (
+          <p>双成入账口径：<strong>{bucket.route}</strong> · 争用桶水位 {bucket["水位"]} · 结案格数 {bucket["结案格数"]}</p>
+        )}
         <div className="row-actions">
           {["失败重启", "永不", "总是"].map((m) => (
             <button key={m} className="btn" onClick={() => flip(m)}>翻到 {m}</button>

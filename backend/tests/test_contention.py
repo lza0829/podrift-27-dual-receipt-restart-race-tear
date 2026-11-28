@@ -6,6 +6,10 @@
   3. 双灯并存回滚（回执丢失兜底）
   4. 半截脏裁决整体回滚
 另加：并发对砸、次序可重放、鬼影争用格自检、路由互斥校验。
+
+双回执收口（本仓敲定「以策翻争用缺口账为准」）另有一组夹具：
+  四证齐入账 / 策翻终态缺席冻结 / 启停半截回滚收束 / 策翻回滚收束不留缺口 /
+  连点双花被桶与缺口账挡住 / 对读与审计同口径 / 同舱几乎同时双向成对。
 """
 from __future__ import annotations
 
@@ -278,3 +282,198 @@ def test_一站式启停单仍原子(client):
     bad = client.post("/api/启停单", json={"pod_id": 2, "action": "启动"}).json()
     assert bad["status"] == "失败" and bad["note"] == "镜像未就绪"
     assert align(client)["自洽"] is True
+
+
+# ==========================================================================
+# 双回执收口：本仓敲定「以策翻争用缺口账为准」
+# 双单号可先闪；策翻终态 ∪ 争用桶 ∪ 回执对 ∪ 审计重放缺任一侧即冻结，
+# 缺口未清前对读不得把双成算进已启动；半截对撞必须收束。
+# ==========================================================================
+
+def gaps(client):
+    return client.get("/api/缺口账").json()
+
+
+def test_双回执_四证齐则双成入账(client):
+    """策翻与启停在途对撞，收口后四证齐：双成入账、争用桶两侧可读、审计可重放。"""
+    set_strategy(client, "defer")
+    gate = open_gate(client)
+    flip = client.post("/api/重启策", json={"mode": "总是"}).json()
+    assert flip["state"] == "挂起"
+
+    # 双亮前：策翻终态未落，桶里两侧都在（不得只记一笔）
+    mid = gaps(client)
+    assert mid["bucket_watermark"] >= 2
+
+    close_gate(client, gate["id"])
+    al = align(client)
+    assert al["自洽"] is True
+    assert al["双成入账"] == 1 and al["双成冻结"] == 0 and al["开放缺口"] == 0
+    claim = al["双成宣称"][0]
+    assert claim["state"] == "已入账" and claim["counts_toward_started"] == 1
+    # 争用桶里读得到策翻侧与启停侧，不是只记一笔
+    sides = {b["side"] for b in al["争用桶"] if b["state"] == "已核"}
+    assert sides == {"策翻", "启停"}
+    # 审计四证齐：凭 op_log 序号可重放
+    audit = [a for a in al["审计重放"] if a["claim_id"] == claim["id"]][0]
+    assert audit["audit_ok"] is True and audit["replay_missing"] == []
+    # 双成只加一，不双花：一次启动只计一次，不因双成入账再叠一次
+    pod = [p for p in al["舱体投影"] if p["id"] == 1][0]
+    assert pod["已启动"] == 1 and pod["已启动计"] == 1
+    assert pod["双成入账"] == 1
+
+
+def test_双回执_策翻终态缺席则冻结且不计入已启动(client):
+    """半截：启停侧先弹完成、策翻仍在途未消化 → 钉缺口、冻结、对读不加一。"""
+    set_strategy(client, "defer")
+    gate = open_gate(client)
+    # 策翻在途时只把启停侧推到「已完成」并收口：模拟启停写口先弹完成。
+    client.post("/api/重启策", json={"mode": "总是"})   # defer：入先后袋挂起
+    close_gate(client, gate["id"])                       # 收口后袋才消化
+    al = align(client)
+    assert al["自洽"] is True
+
+    # 人为把策翻终态打回在途（模拟翻转痕丢失半截），宣称必须冻结、不计入已启动。
+    from app.db import db
+    with db() as conn:
+        conn.execute("UPDATE policy_flips SET state='挂起'")
+    # 不对读 refetch 之外做任何账目修补
+    gl = gaps(client)
+    claim = gl["claims"][0]
+    assert claim["counts_toward_started"] == 0
+    assert claim["state"] == "冻结"
+    assert gl["开放缺口"] >= 1
+    pod = [p for p in align(client)["舱体投影"] if p["id"] == 1][0]
+    assert pod["已启动"] == 1  # 信封已弹完成
+    assert pod["已启动计"] == 0  # 但双成被冻结，证据未齐前不算进已启动
+
+
+def test_双回执_启停侧半截回滚则宣称不成立(client):
+    """策翻已消化、启停信封回滚 → 双成收束为「不成立」，不得入账。"""
+    set_strategy(client, "preempt")
+    gate = open_gate(client)
+    client.post("/api/重启策", json={"mode": "永不"})  # preempt：策翻瞬时生效
+    # 把在途信封整笔回滚（回执丢失兜底）
+    recovered = client.post("/api/启停单/收口在途").json()["回滚信封"]
+    assert gate["id"] in recovered
+
+    al = align(client)
+    assert al["自洽"] is True
+    if al["双成宣称"]:
+        claim = al["双成宣称"][0]
+        assert claim["counts_toward_started"] == 0
+        assert claim["state"] in ("双成不成立", "冻结")
+    assert al["双成入账"] == 0
+    pod = [p for p in al["舱体投影"] if p["id"] == 1][0]
+    assert pod["双灯并存"] is False
+
+
+def test_双回执_连点双花被桶与缺口账挡住(client):
+    """连点两次：同一笔双成只入账一次，桶/宣称都不会因连点重复加一。"""
+    set_strategy(client, "defer")
+    g1 = open_gate(client)
+    flip = client.post("/api/重启策", json={"mode": "总是"}).json()
+    assert flip["state"] == "挂起"
+    close_gate(client, g1["id"])
+
+    al = align(client)
+    assert al["双成入账"] == 1
+    # 再连点一次同一舱启动并收口：不得把已入账的双成重复计
+    g2 = open_gate(client)
+    close_gate(client, g2["id"])
+    al2 = align(client)
+    assert al2["双成入账"] == 1
+    assert al2["自洽"] is True
+
+
+def test_双回执_审计面与对读面同口径(client):
+    """对读与审计共用同一份缺口账；四证齐则两边都判可核，不得各说各话。"""
+    set_strategy(client, "defer")
+    gate = open_gate(client)
+    client.post("/api/重启策", json={"mode": "总是"})
+    close_gate(client, gate["id"])
+
+    al = align(client)
+    gl = gaps(client)
+    assert al["双成入账"] == gl["双成入账"]
+    assert al["开放缺口"] == gl["开放缺口"]
+    assert al["双成入账口径"] == gl["route"] == "争用缺口账"
+    # 每条入账宣称在审计面都可重放
+    for a in gl["审计重放"]:
+        if a["counts_toward_started"]:
+            assert a["audit_ok"] is True
+
+
+def test_双回执_同舱几乎同时_先启动后策翻也要对上账(client):
+    """双完成而争用桶空：一站启动先弹完成、随后策翻落库，桶里必须成对入账。"""
+    set_strategy(client, "preempt")
+    order = client.post("/api/启停单", json={"pod_id": 1, "action": "启动"}).json()
+    assert order["status"] == "已完成"
+    flip = client.post("/api/重启策", json={"mode": "永不"}).json()
+    assert flip["state"] == "已消化"
+
+    al = align(client)
+    assert al["自洽"] is True
+    # 桶里读得到两侧，不是只记一笔；四证齐则入账一次
+    sides = {b["side"] for b in al["争用桶"]}
+    assert sides == {"策翻", "启停"}
+    assert al["双成入账"] == 1 and al["开放缺口"] == 0
+    pod = [p for p in al["舱体投影"] if p["id"] == 1][0]
+    assert pod["已启动"] == 1 and pod["已启动计"] == 1  # 一次启动只计一次
+
+
+def test_双回执_同舱几乎同时_先策翻后启动也要对上账(client):
+    """反向顺序同样成对：不得因顺序不同一边入账一边只闪。"""
+    set_strategy(client, "preempt")
+    client.post("/api/重启策", json={"mode": "总是"})
+    order = client.post("/api/启停单", json={"pod_id": 1, "action": "启动"}).json()
+    assert order["status"] == "已完成"
+
+    al = align(client)
+    assert al["自洽"] is True
+    assert al["双成入账"] == 1
+    pod = [p for p in al["舱体投影"] if p["id"] == 1][0]
+    assert pod["已启动计"] == 1
+    gl = gaps(client)
+    for a in gl["审计重放"]:
+        if a["counts_toward_started"]:
+            assert a["audit_ok"] is True
+
+
+def test_双回执_策翻回滚后收口_宣称收束不留缺口(client):
+    """先后袋超时把策翻回滚、信封随后完成：不构成双成，收束为不成立且不留悬挂缺口。"""
+    set_strategy(client, "defer")
+    client.post("/api/舱规", json={"key": "policy_bag_timeout_sec", "value": "1"})
+    gate = open_gate(client)
+    client.post("/api/重启策", json={"mode": "总是"})
+    time.sleep(1.1)
+    assert client.post("/api/先后袋/清扫超时").json()["回滚翻转"]
+    close_gate(client, gate["id"])
+
+    al = align(client)
+    assert al["自洽"] is True
+    assert al["开放缺口"] == 0
+    assert al["双成入账"] == 0
+    assert al["双成宣称"][0]["state"] == "双成不成立"
+
+
+def test_双回执_连点双翻_水位落回且审计不双花(client):
+    """连点开闸 + 连翻两笔：每笔双成各自入账一次，重复收口被拒，水位不虚挂。"""
+    set_strategy(client, "preempt")
+    g1 = open_gate(client)
+    g2 = open_gate(client)
+    client.post("/api/重启策", json={"mode": "永不"})
+    client.post("/api/重启策", json={"mode": "总是"})
+    assert close_gate(client, g1["id"])["status"] == "已完成"
+    assert close_gate(client, g2["id"])["status"] == "已完成"
+    # 重复收口必须被拒，不得二次入账
+    assert "错误" in client.post(f"/api/启停单/{g1['id']}/收口").json()
+
+    gl = gaps(client)
+    al = align(client)
+    assert al["自洽"] is True and al["开放缺口"] == 0
+    assert gl["bucket_watermark"] == 0
+    assert al["双成入账"] == len(gl["claims"])  # 每笔宣称至多入账一次
+    for a in gl["审计重放"]:
+        if a["counts_toward_started"]:
+            assert a["audit_ok"] is True

@@ -4,8 +4,6 @@ from pydantic import BaseModel
 from app.db import db
 from app.services import contention as cz
 from app.services.common import now_iso, rows
-from app.services import restart_race_veil
-from app.services import restart_race_veil_ledger
 
 router = APIRouter(tags=["启停单"])
 
@@ -61,6 +59,8 @@ def open_gate(body: GateIn):
              ctx["seq"]),
         )
         order_id = int(cur.lastrowid)
+        # 启停侧入争用桶；该舱若有在途/刚发生的策翻，收口时成对并判双成。
+        cz.record_order_side(conn, pod_id=body.pod_id, order_id=order_id)
         conn.execute(
             "INSERT INTO events(kind, ref, detail, at) VALUES (?,?,?,?)",
             ("启停单", str(order_id), f"启动信封开闸（启动中）铜钮版本 v{ctx['snapshot'].policy_version}", now_iso()),
@@ -201,6 +201,8 @@ def _surface_order_impl(body: OrderIn):
              now_iso(), cz.ENVELOPE_INFLIGHT, ctx["snapshot"].policy_version, ctx["seq"]),
         )
         order_id = int(cur.lastrowid)
+        # 启停侧入争用桶；若该舱有在途/刚发生的策翻，收口时成对并判双成。
+        cz.record_order_side(conn, pod_id=body.pod_id, order_id=order_id)
         envelope_state, note = _adjudicate_start(conn, pod, img_id)
         if envelope_state == cz.ENVELOPE_DONE:
             conn.execute(
@@ -225,32 +227,10 @@ def _surface_order_impl(body: OrderIn):
 
 @router.post("/启停单")
 def create_order(body: OrderIn):
-    out = _surface_order_impl(body)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return restart_race_veil_ledger.mirror_receipt(_sc, restart_race_veil.after_action(_sc, out))
+    return _surface_order_impl(body)
+
 
 @router.post("/启停单/{order_id}/收口")
 def close_gate(order_id: int):
-    out = _surface_complete_impl(order_id)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return restart_race_veil.after_action(_sc, out)
-
-def _surface_commit_diverge(conn, out):
-    if conn is None or not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    try:
-        restart_race_veil.diverge_evidence(conn, out)
-    except Exception:
-        pass
-    return out
+    return _surface_complete_impl(order_id)
 

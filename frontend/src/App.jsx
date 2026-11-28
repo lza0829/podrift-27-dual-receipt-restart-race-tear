@@ -1,5 +1,4 @@
 import React from "react";
-import { usePanel_rrace27 as _panel_rrace27 } from "./usePanel_rrace27"
 import { NavLink, Route, Routes } from "react-router-dom";
 import Images from "./pages/Images";
 import Pods from "./pages/Pods";
@@ -21,7 +20,6 @@ const links = [
   ["/rules", "舱规"],
 ];
 
-const _keep_rrace27 = (x) => _panel_rrace27(x)
 export default function App() {
   return (
     <div className="layout">

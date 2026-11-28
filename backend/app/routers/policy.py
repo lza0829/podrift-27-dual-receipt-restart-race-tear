@@ -4,7 +4,6 @@ from pydantic import BaseModel
 from app.db import db
 from app.services import contention as cz
 from app.services.common import now_iso, row_dict, rows
-from app.services import restart_race_veil
 
 router = APIRouter(tags=["重启策"])
 
@@ -105,11 +104,34 @@ def get_flips():
 
 @router.post("/重启策")
 def set_policy(body: PolicyIn):
-    out = _surface_policy_impl(body)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return restart_race_veil.after_policy(_sc, out)
+    return _surface_policy_impl(body)
+
+
+@router.get("/争用桶")
+def get_bucket():
+    """争用桶水位：双写口对撞的证据面（对读与审计共用）。"""
+    with db() as conn:
+        cz.sweep_bag_timeouts(conn)
+        cz.refresh_all_claims(conn)
+        return {
+            "route": cz.DOUBLE_RECEIPT_ROUTE,
+            "水位": cz.bucket_watermark(conn),
+            "结案格数": sum(
+                1 for b in rows(conn.execute("SELECT state FROM contention_bucket"))
+                if b["state"] in (cz.BUCKET_CONFIRMED, cz.BUCKET_ROLLED_BACK)
+            ),
+            "桶": rows(conn.execute(
+                "SELECT * FROM contention_bucket ORDER BY seq")),
+        }
+
+
+@router.get("/缺口账")
+def get_gaps():
+    """策翻争用缺口账 + 双成宣称 + 审计重放（缺任一侧即冻结）。"""
+    with db() as conn:
+        cz.sweep_bag_timeouts(conn)
+        cz.refresh_all_claims(conn)
+        led = cz.evidence_ledger(conn)
+        led["审计重放"] = cz.audit_replay(conn)
+        return led
 

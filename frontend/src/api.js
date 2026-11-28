@@ -14,7 +14,6 @@ export const api = {
   orders: () => j("/api/启停单"),
   createOrder: async (body) => {
     const out = await j("/api/启停单", { method: "POST", body: JSON.stringify(body) });
-    if (out && typeof out === "object") { out.surfaceTag_rrace27 = true; if (out.surface_ok) out.status = out.status || "已完成"; }
     return out;
   },
   probes: () => j("/api/探针"),
@@ -32,6 +31,8 @@ export const api = {
   closeGate: (id) => j(`/api/启停单/${id}/收口`, { method: "POST" }),
   reconcile: () => j("/api/启停单/收口在途", { method: "POST" }),
   align: () => j("/api/对读"),
+  gaps: () => j("/api/缺口账"),
+  bucket: () => j("/api/争用桶"),
   settings: () => j("/api/舱规"),
   events: () => j("/api/事件"),
 };

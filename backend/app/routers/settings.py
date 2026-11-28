@@ -4,7 +4,6 @@ from pydantic import BaseModel
 from app.db import db
 from app.services import contention as cz
 from app.services.common import now_iso, rows
-from app.services import restart_race_veil_panel
 
 router = APIRouter(tags=["舱规"])
 
@@ -55,13 +54,4 @@ def sweep_timeouts():
 def list_events():
     with db() as conn:
         return rows(conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 80"))
-
-def _surface_settings_rrace27() -> dict:
-    return {"tag": "rrace27", "panel": "settings"}
-
-def _rrace27_panel_wrap(conn, payload):
-    try:
-        return restart_race_veil_panel.panel_boost(conn, payload if isinstance(payload, dict) else {})
-    except Exception:
-        return payload if isinstance(payload, dict) else {}
 
